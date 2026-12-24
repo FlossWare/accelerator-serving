@@ -70,7 +70,7 @@ sequentially.
 - **KV-window capacity (issue #13)**: NPUW generates at most
   `MAX_PROMPT_LEN + MIN_RESPONSE_LEN − prompt_tokens` tokens and stops there without
   any error (prefix-exact truncation; confirmed on the NPU, see
-  [npu-early-stop-investigation.md](npu-early-stop-investigation.md)). The
+  [npu-early-stop-investigation.md](https://github.com/FlossWare/accelerator-npu/blob/main/docs/npu-early-stop-investigation.md)). The
   `max_new_tokens` range check alone ([1, 256]) would admit requests that are
   certain to be truncated at the default `--max-prompt-len 64` (window 128), so the
   server additionally rejects `prompt_tokens + max_new_tokens > kv_capacity` with 400

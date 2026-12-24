@@ -79,7 +79,7 @@ KV-cache capacity (issue #13)
 * The NPUW KV window holds ``MAX_PROMPT_LEN + MIN_RESPONSE_LEN`` tokens
   (prompt + generated combined; 64 + 64 = 128 by default).  GenAI stops a
   generation gracefully when it reaches that window, returning a shorter,
-  prefix-exact response with no error (docs/npu-early-stop-investigation.md,
+  prefix-exact response with no error (https://github.com/FlossWare/accelerator-npu/blob/main/docs/npu-early-stop-investigation.md,
   validation/results/boundary-probes.json).
 * So that this truncation is never silent, a request whose counted prompt
   tokens (history included) plus ``max_new_tokens`` exceed that capacity is
