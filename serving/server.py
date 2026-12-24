@@ -110,14 +110,16 @@ Shutdown policy (issue #3)
      sequence; concurrent callers wait for the first call to finish.
 
 Endpoints:
-  POST /generate        {"session": "id", "prompt": "...", "max_new_tokens": 32}
-  POST /reset           {"session": "id"}
-  GET  /health          {"ok": true, "requests_done": [...], "queue_depth": [...],
-                         "queue_capacity": [...], "queue_depth_total": N,
-                         "sessions": N, "sessions_active": N,
-                         "session_capacity": N, "session_evictions": N,
-                         "kv_capacity": N, ...}
-  POST /shutdown        orderly shutdown
+  POST /generate          {"session": "id", "prompt": "...", "max_new_tokens": 32}
+  POST /reset             {"session": "id"}
+  POST /v1/messages       Anthropic Messages API (text-only; accelerator.adapters)
+  POST /v1/chat/completions  OpenAI Chat Completions (text-only)
+  GET  /health            {"ok": true, "requests_done": [...], "queue_depth": [...],
+                           "queue_capacity": [...], "queue_depth_total": N,
+                           "sessions": N, "sessions_active": N,
+                           "session_capacity": N, "session_evictions": N,
+                           "kv_capacity": N, ...}
+  POST /shutdown          orderly shutdown
 
 Usage:
   server.py [--port 8931] [--workers 1] [--device NPU|GPU] [--f32] [--max-prompt-len 64]
@@ -135,6 +137,22 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Protocol translation comes from the accelerator contracts package
+# (issues #26-#28): the adapters own payload validation and response shape
+# so this file owns transport only.
+try:
+    from accelerator import (ErrorKind, ExecutionError, FinishReason,
+                             InferenceResult)
+    from accelerator.adapters import (AdapterError,
+                                      AnthropicMessagesAdapter,
+                                      OpenAIChatAdapter, error_body,
+                                      http_status_for)
+except ImportError as _missing:  # pragma: no cover - install guard
+    raise SystemExit(
+        'serving/server.py requires the FlossWare accelerator contracts '
+        'package:\n  pip install --user '
+        'git+https://github.com/FlossWare/accelerator.git') from _missing
 
 # The OpenVINO GenAI runtime is imported lazily in _load_pipeline().  The
 # guard below preserves the original "do not re-run the server in a GenAI
@@ -184,6 +202,33 @@ DEFAULT_DRAIN_TIMEOUT_S = max(0.0, _env_float('DRAIN_TIMEOUT_S', 30.0))
 # Upper bound on retained session state (history + gate).  See the module
 # docstring for the eviction policy (issue #12).
 DEFAULT_MAX_SESSIONS = max(1, _env_int('SESSIONS_MAX', 1024))
+
+
+def _role_tagged_prompt(system: str, turns: list) -> str:
+    """Conversation flattening shared by both protocol adapters.
+
+    Preserves the serving prototype's original format (raw system text,
+    ``Human:``/``Assistant:`` tagged turns, trailing ``Assistant:``) so
+    model-facing prompts are unchanged by the adapter migration; the
+    adapter itself hardcodes no chat template.
+    """
+    parts = [system] if system else []
+    parts += [text for role, text in turns if role == 'system']
+    parts += [f'{"Human" if role == "user" else "Assistant"}: {text}'
+              for role, text in turns if role != 'system']
+    parts.append('Assistant:')
+    return '\n\n'.join(parts)
+
+
+_ANTHROPIC_ADAPTER = AnthropicMessagesAdapter(
+    prompt_formatter=_role_tagged_prompt)
+_OPENAI_ADAPTER = OpenAIChatAdapter(
+    prompt_formatter=_role_tagged_prompt)
+
+#: Worker result finish_reason strings -> contract enum.
+_FINISH_REASONS = {'end_turn': FinishReason.END_TURN,
+                   'max_tokens': FinishReason.MAX_TOKENS,
+                   'length': FinishReason.LENGTH}
 
 
 class WorkerStopping(Exception):
@@ -406,10 +451,31 @@ class Worker:
                     # VLMPipeline (multimodal exports served text-only)
                     # returns VLMDecodedResults, not a plain string.
                     text = out.texts[0] if getattr(out, 'texts', None) else out
+                    # Tokenizer-true accounting (issue #24): protocol
+                    # adapters must never estimate usage from characters.
+                    n_gen = self.count_tokens(text)
+                    n_prompt = item.get('prompt_tokens')
+                    if n_prompt is None:
+                        n_prompt = self.count_tokens(item['prompt'])
+                    # Finish reason reported, never defaulted: the NPU KV
+                    # window (prompt + generated) silently truncates, so a
+                    # generation stopped at the boundary is a length stop,
+                    # not a natural turn.
+                    if (self.kv_capacity is not None and n_gen <
+                            item['max_new_tokens']
+                            and n_prompt + n_gen >= self.kv_capacity):
+                        finish = 'length'
+                    elif n_gen >= item['max_new_tokens']:
+                        finish = 'max_tokens'
+                    else:
+                        finish = 'end_turn'
                     item['result'] = {
                         'text': text,
                         'gen_s': round(time.perf_counter() - t0, 3),
                         'worker': self.id,
+                        'generated_tokens': n_gen,
+                        'prompt_tokens': n_prompt,
+                        'finish_reason': finish,
                     }
             except Exception as e:  # noqa: BLE001 - a request must not kill the worker
                 self.errors += 1
@@ -922,155 +988,124 @@ def make_handler(state: ServerState):
             if path == '/v1/messages':
                 self._handle_messages(payload)
                 return
+            if path == '/v1/chat/completions':
+                self._handle_chat(payload)
+                return
             self._json(404, {'error': 'not_found'})
 
-        # ---- Anthropic Messages-API shim (v1: text-only) ----
+        # ---- Protocol adapters (issues #26-#28; thinkpad #24) ----
 
         def _handle_messages(self, payload: dict) -> None:
-            """POST /v1/messages — Anthropic Messages API shape (text-only).
+            """POST /v1/messages — Anthropic Messages API (text-only).
 
-            Lets local models act as ensemble workers/arbiters for simple
-            clients (scripts, curl, custom worker harnesses). One server
-            instance serves one model; the request's ``model`` field is
-            accepted as-is. Tool use is NOT supported: requests carrying
-            ``tools`` are rejected with a clear error rather than silently
-            ignored. Each call is self-contained (no session history).
+            Lets local models act as ensemble workers/arbiters for
+            simple clients.  Translation and validation live in
+            ``accelerator.adapters`` (issue #24): usage reports
+            tokenizer-true counts, stop_reason is reported rather
+            than defaulted, ``stream=true`` is refused instead of
+            faked, tools are rejected explicitly, and malformed input
+            is a structured 400.  Each call is self-contained (no
+            session history).
             """
-            import json as _json
-
-            if payload.get('tools'):
-                self._json(400, {
-                    'type': 'error',
-                    'error': {'type': 'invalid_request_error',
-                              'message': 'tool use is not supported by the '
-                                         'local serving shim (text-only v1)'}})
-                return
-            msgs = payload.get('messages')
-            if not isinstance(msgs, list) or not msgs:
-                self._json(400, {
-                    'type': 'error',
-                    'error': {'type': 'invalid_request_error',
-                              'message': 'messages must be a non-empty list'}})
-                return
             try:
-                max_tokens = int(payload.get('max_tokens', 1024))
-            except (TypeError, ValueError):
-                self._json(400, {
-                    'type': 'error',
-                    'error': {'type': 'invalid_request_error',
-                              'message': 'max_tokens must be an integer'}})
+                ireq = _ANTHROPIC_ADAPTER.parse(payload)
+            except AdapterError as e:
+                self._json(e.status, e.body)
                 return
-            if not (1 <= max_tokens <= 4096):
-                self._json(400, {
-                    'type': 'error',
-                    'error': {'type': 'invalid_request_error',
-                              'message': 'max_tokens out of range [1, 4096]'}})
+            self._run_protocol_request(
+                ireq, payload.get('model', 'local'),
+                _ANTHROPIC_ADAPTER.render, 'anthropic')
+
+        def _handle_chat(self, payload: dict) -> None:
+            """POST /v1/chat/completions — OpenAI Chat Completions
+            (text-only), with the same honesty rules as /v1/messages."""
+            try:
+                ireq = _OPENAI_ADAPTER.parse(payload)
+            except AdapterError as e:
+                self._json(e.status, e.body)
                 return
+            self._run_protocol_request(
+                ireq, payload.get('model', 'local'),
+                _OPENAI_ADAPTER.render, 'openai')
 
-            def _content_text(content):
-                if isinstance(content, str):
-                    return content
-                if isinstance(content, list):
-                    parts = [b.get('text', '') for b in content
-                             if isinstance(b, dict) and b.get('type') == 'text']
-                    return '\n'.join(p for p in parts if p)
-                return ''
+        def _protocol_error(self, kind: ErrorKind, message: str,
+                            protocol: str) -> None:
+            err = ExecutionError(kind, message)
+            self._json(http_status_for(err), error_body(err, protocol))
 
-            system = payload.get('system') or ''
-            if not isinstance(system, str):
-                system = _content_text(system)
-            prompt_parts = [system] if system else []
-            for m in msgs:
-                role = m.get('role', 'user')
-                text = _content_text(m.get('content', ''))
-                if not text:
-                    continue
-                tag = 'Human' if role == 'user' else 'Assistant'
-                prompt_parts.append(f'{tag}: {text}')
-            prompt_parts.append('Assistant:')
-            full_prompt = '\n\n'.join(prompt_parts)
-
-            n_tok = state.workers[0].count_tokens(full_prompt)
+        def _run_protocol_request(self, ireq, model, render,
+                                  protocol: str) -> None:
+            """Sessionless execution path shared by both adapters."""
+            worker = state.workers[0]
+            n_tok = worker.count_tokens(ireq.prompt)
             if n_tok > HISTORY_LIMIT_TOKENS:
-                self._json(400, {
-                    'type': 'error',
-                    'error': {'type': 'invalid_request_error',
-                              'message': f'prompt_too_long: {n_tok} tokens > '
-                                         f'{HISTORY_LIMIT_TOKENS}'}})
+                self._protocol_error(
+                    ErrorKind.INVALID_REQUEST,
+                    f'prompt_too_long: {n_tok} tokens > '
+                    f'{HISTORY_LIMIT_TOKENS}', protocol)
                 return
+            # NPU KV-window admission (issue #24 honesty): refuse with
+            # the exact numbers instead of letting the NPU silently
+            # truncate the generation.
+            if worker.device == 'NPU':
+                if n_tok > worker.max_prompt_len:
+                    self._protocol_error(
+                        ErrorKind.INVALID_REQUEST,
+                        f'prompt_too_long: {n_tok} tokens > '
+                        f'MAX_PROMPT_LEN {worker.max_prompt_len}',
+                        protocol)
+                    return
+                if (worker.kv_capacity is not None and n_tok
+                        + ireq.max_new_tokens > worker.kv_capacity):
+                    self._protocol_error(
+                        ErrorKind.INVALID_REQUEST,
+                        f'exceeds_kv_capacity: {n_tok} + '
+                        f'{ireq.max_new_tokens} > NPUW KV window '
+                        f'{worker.kv_capacity} tokens; lower max_tokens',
+                        protocol)
+                    return
 
-            stream = bool(payload.get('stream'))
-            req = {'prompt': full_prompt, 'max_new_tokens': max_tokens,
-                   'done': threading.Event(), 'stream': stream,
-                   'chunks': []}
+            req = {'prompt': ireq.prompt,
+                   'max_new_tokens': ireq.max_new_tokens,
+                   'prompt_tokens': n_tok,
+                   'done': threading.Event()}
             try:
                 state.submit(req)
             except queue.Full:
-                self._json(429, {
-                    'type': 'error',
-                    'error': {'type': 'overloaded_error',
-                              'message': 'all worker queues are full'}})
+                self._protocol_error(
+                    ErrorKind.OVERLOAD, 'all worker queues are full',
+                    protocol)
                 return
             if not req['done'].wait(timeout=600):
-                self._json(504, {
-                    'type': 'error',
-                    'error': {'type': 'api_error',
-                              'message': 'generation timed out'}})
+                self._protocol_error(
+                    ErrorKind.TIMEOUT, 'generation timed out', protocol)
                 return
             if 'error' in req:
-                self._json(500, {
-                    'type': 'error',
-                    'error': {'type': 'api_error',
-                              'message': req['error']}})
+                self._protocol_error(
+                    ErrorKind.BACKEND_FAILURE, str(req['error']),
+                    protocol)
                 return
+            r = req['result']
+            ires = InferenceResult(
+                request_id=ireq.request_id,
+                text=r['text'],
+                generated_tokens=r['generated_tokens'],
+                finish_reason=_FINISH_REASONS[r['finish_reason']],
+                backend=f'worker-{r["worker"]}',
+                device=worker.device,
+                prompt_tokens=r['prompt_tokens'],
+                details={'model': model},
+            )
+            # render raises (500) rather than estimating if token
+            # counts are missing -- the adapters never guess usage.
+            try:
+                body = render(ires)
+            except ValueError as e:
+                self._protocol_error(ErrorKind.BACKEND_FAILURE, str(e),
+                                     protocol)
+                return
+            self._json(200, body)
 
-            text = req['result']['text']
-            msg_id = f'msg_local_{req["result"].get("worker", 0)}_{int(time.time() * 1000)}'
-            out_tokens = req['result'].get('generated_tokens', len(text) // 4)
-            stop = ('max_tokens' if req['result'].get('generated')
-                    == max_tokens else 'end_turn')
-            if stream:
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/event-stream')
-                self.send_header('Cache-Control', 'no-cache')
-                self.end_headers()
-
-                def sse(event, data):
-                    self.wfile.write(
-                        f'event: {event}\ndata: {_json.dumps(data)}\n\n'
-                        .encode())
-
-                sse('message_start', {
-                    'type': 'message_start',
-                    'message': {'id': msg_id, 'type': 'message',
-                                'role': 'assistant',
-                                'model': payload.get('model', 'local'),
-                                'content': [], 'stop_reason': None,
-                                'usage': {'input_tokens': n_tok,
-                                          'output_tokens': 0}}})
-                sse('content_block_start', {
-                    'type': 'content_block_start', 'index': 0,
-                    'content_block': {'type': 'text', 'text': ''}})
-                # coarse deltas: whole text in one delta (v1)
-                sse('content_block_delta', {
-                    'type': 'content_block_delta', 'index': 0,
-                    'delta': {'type': 'text_delta', 'text': text}})
-                sse('content_block_stop', {
-                    'type': 'content_block_stop', 'index': 0})
-                sse('message_delta', {
-                    'type': 'message_delta',
-                    'delta': {'stop_reason': stop, 'stop_sequence': None},
-                    'usage': {'output_tokens': out_tokens}})
-                sse('message_stop', {'type': 'message_stop'})
-            else:
-                self._json(200, {
-                    'id': msg_id, 'type': 'message', 'role': 'assistant',
-                    'model': payload.get('model', 'local'),
-                    'content': [{'type': 'text', 'text': text}],
-                    'stop_reason': stop,
-                    'stop_sequence': None,
-                    'usage': {'input_tokens': n_tok,
-                              'output_tokens': out_tokens}})
 
         def _handle_reset(self, payload: dict) -> None:
             session, err = _validate_session(payload)
@@ -1170,6 +1205,7 @@ def make_handler(state: ServerState):
                     return
 
                 req = {'prompt': full_prompt, 'max_new_tokens': max_new,
+                       'prompt_tokens': n_tok,
                        'done': threading.Event()}
                 try:
                     state.submit(req)

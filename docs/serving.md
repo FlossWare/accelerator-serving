@@ -230,23 +230,48 @@ Intel Arc iGPU via the plain stateful path (M3 phase 1):
 ## Anthropic Messages-API shim (`POST /v1/messages`)
 
 Text-only v1 of the Anthropic Messages API, for driving local models as
-ensemble workers/arbiters from any HTTP client:
+ensemble workers/arbiters from any HTTP client.  Translation and
+validation live in
+[`accelerator.adapters`](https://github.com/FlossWare/accelerator)
+(issue #24 honesty rules):
 
-- Request: `model`, `max_tokens` (1–4096), `system`, `messages[]` (string or
-  text-block content), optional `stream` (SSE). The conversation is flattened
-  to `system + Human:/Assistant: turns`; each call is self-contained (no
+- Request: `model`, `max_tokens` (required, 1–4096), `system`, `messages[]`
+  (string or text-block content). The conversation is flattened to
+  `system + Human:/Assistant: turns`; each call is self-contained (no
   session history).
-- Response (non-streaming): Anthropic message shape with `content` blocks and
-  `usage`; streaming: standard SSE event sequence (message_start through
-  message_stop; v1 emits the full text as one delta).
+- Response: Anthropic message shape with `content` blocks, `stop_reason`,
+  and `usage` whose `input_tokens`/`output_tokens` are **tokenizer-true
+  counts from the worker** — never character-count estimates.
+  `stop_reason` is reported (`end_turn` / `max_tokens`), never defaulted;
+  a generation stopped at the NPU KV-window boundary is refused at
+  admission with the exact numbers rather than silently truncated.
+- **`stream: true` is refused with a structured 400** — this backend is
+  non-streaming, and emitting the full text as one pseudo-delta would
+  hide real first-token latency (issue #24). Streaming arrives with real
+  incremental delivery, not before.
 - Errors use the Anthropic error envelope: `400 invalid_request_error`
-  (malformed request, `prompt_too_long`), **`400` with an explicit message
-  when `tools` is present — tool use is NOT supported locally and is never
-  silently ignored**, `429 overloaded_error` (queue saturation), `504` on
-  generation timeout.
+  (malformed request, missing/oversized `max_tokens`, non-text content
+  blocks, `prompt_too_long`, `exceeds_kv_capacity`), **`400` with an
+  explicit message when `tools` is present — tool use is NOT supported
+  locally and is never silently ignored**, `429 rate_limit_error` (queue
+  saturation), `500 api_error` (backend failure), `504` on generation
+  timeout.
 - Works on both `--device NPU` and `--device GPU`; one server serves one
-  model (the `model` field is accepted as-is). `claude -p` integration
-  requires tool-use emulation — documented limitation, not attempted in v1.
+  model (the `model` field is echoed). `claude -p` integration requires
+  tool-use emulation — documented limitation, not attempted in v1.
+
+## OpenAI Chat Completions (`POST /v1/chat/completions`)
+
+Text-only v1 of the OpenAI Chat Completions API, sharing the same
+adapter discipline and sessionless execution path:
+
+- Request: `model`, `messages[]` (`system`/`user`/`assistant`; string or
+  text-part content), `max_tokens`/`max_completion_tokens` (default 256).
+- Response: `chat.completion` shape; `finish_reason` is `stop` or
+  `length` (a capacity stop is a length stop, never a natural turn);
+  `usage` reports tokenizer-true prompt/completion/total tokens.
+- `stream: true` is refused with a structured 400 (same honesty rule as
+  `/v1/messages`).
 
 ## Tests (no NPU required)
 

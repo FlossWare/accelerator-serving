@@ -1129,11 +1129,14 @@ if __name__ == '__main__':
 
 
 class MessagesShimTest(unittest.TestCase):
-    """POST /v1/messages — Anthropic Messages API shape (text-only v1)."""
+    """POST /v1/messages — Anthropic Messages API via accelerator.adapters
+    (issue #24: honest usage, truthful stop_reason, no fake streaming)."""
 
     def test_non_streaming_roundtrip(self):
         pipe = StubPipeline()
-        h = Harness([pipe])
+        # max_prompt_len=256 so the flattening assertions fit the window;
+        # the KV-refusal behaviour has its own test below.
+        h = Harness([pipe], max_prompt_len=256)
         try:
             code, body = h.post('/v1/messages', {
                 'model': 'local-qwen3',
@@ -1161,6 +1164,74 @@ class MessagesShimTest(unittest.TestCase):
         finally:
             h.close()
 
+    def test_usage_and_stop_reason_are_tokenizer_truth(self):
+        """issue #24: usage from real token counts, stop_reason reported.
+
+        The stub answers ' reply1' (7 chars; the harness counter is
+        len(text)): 7 < max_tokens 32 -> end_turn; 7 >= max_tokens 4 ->
+        max_tokens.  Never len(text)//4 estimates or defaulted end_turn.
+        """
+        pipe = StubPipeline()
+        h = Harness([pipe], max_prompt_len=256)
+        try:
+            code, body = h.post('/v1/messages', {
+                'model': 'local', 'max_tokens': 32,
+                'messages': [{'role': 'user', 'content': 'hi'}]})
+            self.assertEqual(code, 200)
+            self.assertEqual(body['usage']['output_tokens'], 7)
+            self.assertEqual(body['usage']['input_tokens'],
+                             len(pipe.calls[0]))
+            self.assertEqual(body['stop_reason'], 'end_turn')
+
+            code, body = h.post('/v1/messages', {
+                'model': 'local', 'max_tokens': 4,
+                'messages': [{'role': 'user', 'content': 'hi'}]})
+            self.assertEqual(code, 200)
+            self.assertEqual(body['stop_reason'], 'max_tokens')
+        finally:
+            h.close()
+
+    def test_stream_true_is_refused_not_faked(self):
+        """issue #24: no single pseudo-delta masquerading as a stream."""
+        pipe = StubPipeline()
+        h = Harness([pipe])
+        try:
+            code, body = h.post('/v1/messages', {
+                'model': 'local', 'max_tokens': 8, 'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}]})
+            self.assertEqual(code, 400)
+            self.assertEqual(body['type'], 'error')
+            self.assertIn('not supported', body['error']['message'])
+            self.assertEqual(len(pipe.calls), 0)
+        finally:
+            h.close()
+
+    def test_npu_kv_window_refused_with_exact_numbers(self):
+        """issue #24 + #13: refuse over-window requests instead of letting
+        the NPU silently truncate.  mpl=64, window=64+64=128."""
+        pipe = StubPipeline()
+        h = Harness([pipe])          # default max_prompt_len=64
+        try:
+            code, body = h.post('/v1/messages', {
+                'model': 'local', 'max_tokens': 64,
+                'messages': [{'role': 'user',
+                              'content': 'x' * 100}]})
+            self.assertEqual(code, 400)
+            self.assertIn('prompt_too_long', body['error']['message'])
+            self.assertEqual(len(pipe.calls), 0)
+
+            # Fits the prompt bound but prompt+max_tokens exceeds the
+            # window: 20 + 120 > 128.
+            code, body = h.post('/v1/messages', {
+                'model': 'local', 'max_tokens': 120,
+                'messages': [{'role': 'user', 'content': 'y' * 20}]})
+            self.assertEqual(code, 400)
+            self.assertIn('exceeds_kv_capacity', body['error']['message'])
+            self.assertIn('128', body['error']['message'])
+            self.assertEqual(len(pipe.calls), 0)
+        finally:
+            h.close()
+
     def test_tools_rejected_explicitly(self):
         pipe = StubPipeline()
         h = Harness([pipe])
@@ -1181,7 +1252,7 @@ class MessagesShimTest(unittest.TestCase):
         h = Harness([pipe])
         try:
             code, body = h.post('/v1/messages', {
-                'max_tokens': 8,
+                'model': 'local', 'max_tokens': 8,
                 'messages': [{'role': 'user', 'content': [
                     {'type': 'text', 'text': 'part one '},
                     {'type': 'text', 'text': 'part two'},
@@ -1195,12 +1266,106 @@ class MessagesShimTest(unittest.TestCase):
         pipe = StubPipeline()
         h = Harness([pipe])
         try:
-            code, body = h.post('/v1/messages', {'max_tokens': 8})
+            # missing model (the adapter enforces the protocol shape)
+            code, body = h.post('/v1/messages', {'max_tokens': 8,
+                                                 'messages': []})
             self.assertEqual(code, 400)
+            # missing messages
+            code, body = h.post('/v1/messages', {'model': 'm',
+                                                 'max_tokens': 8})
+            self.assertEqual(code, 400)
+            # max_tokens beyond the protocol ceiling
             code, body = h.post('/v1/messages', {
+                'model': 'm',
                 'messages': [{'role': 'user', 'content': 'x'}],
                 'max_tokens': 99999})
             self.assertEqual(code, 400)
             self.assertEqual(body['error']['type'], 'invalid_request_error')
+            # malformed member: structured 400, not a handler crash (#24)
+            code, body = h.post('/v1/messages', {
+                'model': 'm', 'max_tokens': 8,
+                'messages': ['not-an-object']})
+            self.assertEqual(code, 400)
+            self.assertEqual(body['error']['type'], 'invalid_request_error')
+            # non-text blocks refused, not silently dropped
+            code, body = h.post('/v1/messages', {
+                'model': 'm', 'max_tokens': 8,
+                'messages': [{'role': 'user', 'content': [
+                    {'type': 'image', 'source': {}}]}]})
+            self.assertEqual(code, 400)
+        finally:
+            h.close()
+
+
+class ChatCompletionsTest(unittest.TestCase):
+    """POST /v1/chat/completions — OpenAI Chat Completions (text-only)."""
+
+    def test_roundtrip_with_usage_and_finish_reason(self):
+        pipe = StubPipeline()
+        h = Harness([pipe], max_prompt_len=256)
+        try:
+            code, body = h.post('/v1/chat/completions', {
+                'model': 'local-qwen3',
+                'messages': [
+                    {'role': 'system', 'content': 'Be terse.'},
+                    {'role': 'user', 'content': 'hi'},
+                ]})
+            self.assertEqual(code, 200)
+            self.assertEqual(body['object'], 'chat.completion')
+            self.assertEqual(body['model'], 'local-qwen3')
+            choice = body['choices'][0]
+            self.assertEqual(choice['message']['role'], 'assistant')
+            self.assertEqual(choice['message']['content'], ' reply1')
+            self.assertEqual(choice['finish_reason'], 'stop')
+            # tokenizer-truth usage: 7 output tokens, len(prompt) input
+            self.assertEqual(body['usage']['completion_tokens'], 7)
+            self.assertEqual(body['usage']['prompt_tokens'],
+                             len(pipe.calls[0]))
+            self.assertEqual(body['usage']['total_tokens'],
+                             len(pipe.calls[0]) + 7)
+            # system flattening: raw system text then Human tag
+            self.assertIn('Be terse.', pipe.calls[0])
+            self.assertIn('Human: hi', pipe.calls[0])
+        finally:
+            h.close()
+
+    def test_max_tokens_termination_reports_length(self):
+        pipe = StubPipeline()
+        h = Harness([pipe], max_prompt_len=256)
+        try:
+            code, body = h.post('/v1/chat/completions', {
+                'model': 'local', 'max_tokens': 4,
+                'messages': [{'role': 'user', 'content': 'hi'}]})
+            self.assertEqual(code, 200)
+            self.assertEqual(body['choices'][0]['finish_reason'], 'length')
+        finally:
+            h.close()
+
+    def test_stream_true_is_refused_not_faked(self):
+        pipe = StubPipeline()
+        h = Harness([pipe])
+        try:
+            code, body = h.post('/v1/chat/completions', {
+                'model': 'local', 'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}]})
+            self.assertEqual(code, 400)
+            self.assertIn('not supported', body['error']['message'])
+            self.assertEqual(len(pipe.calls), 0)
+        finally:
+            h.close()
+
+    def test_invalid_requests(self):
+        pipe = StubPipeline()
+        h = Harness([pipe])
+        try:
+            code, body = h.post('/v1/chat/completions', {'model': 'm'})
+            self.assertEqual(code, 400)
+            code, body = h.post('/v1/chat/completions', {
+                'model': 'm', 'messages': []})
+            self.assertEqual(code, 400)
+            code, body = h.post('/v1/chat/completions', {
+                'model': 'm',
+                'messages': [{'role': 'wizard', 'content': 'x'}]})
+            self.assertEqual(code, 400)
         finally:
             h.close()
