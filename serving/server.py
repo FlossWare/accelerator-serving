@@ -212,33 +212,116 @@ def _is_multimodal(model_dir: str) -> bool:
                for a in architectures)
 
 
-def _load_pipeline(props: dict, device: str = 'NPU', f32: bool = False):
-    """Create the real OpenVINO GenAI pipeline (lazy import of the runtime).
+class PipelineBackend:
+    """Device seam between the serving layer and one OpenVINO pipeline.
 
-    NPU: NPUW properties (MAX_PROMPT_LEN etc.) apply and the KV window is
-    bounded (mpl + mrl). GPU: the plain stateful path — NPUW properties are
-    rejected by the plugin — with optional f32 exactness hints.  Multimodal
-    exports (Qwen3.6-35B-A3B, Qwen3-VL, ...) are served text-only through
-    VLMPipeline: LLMPipeline cannot load their graphs at all.
+    This is the in-repo form of the accelerator contracts' inference-backend
+    boundary (issues #26-#28): the serving layer must not know OpenVINO,
+    NPUW, or Vulkan specifics beyond this interface.  The NPU and GPU
+    implementations move to accelerator-npu / accelerator-gpu once those
+    repos exist (#29, #30); until then they live here, behind the seam.
+
+    Subclasses own: runtime properties (NPUW props vs GPU hints), pipeline
+    construction, and the device's capacity model (KV window or None).
     """
-    import openvino_genai as genai
 
-    ai_root = os.environ.get('FLOSSWARE_AI_ROOT', os.path.expanduser('~/AI'))
-    model_dir = os.environ.get('NPU_MODEL_DIR',
-                               f'{ai_root}/models/openvino/qwen3-0.6b-int4')
-    if device == 'GPU':
+    device = 'NPU'
+
+    def resolve_model_dir(self) -> str:
+        """Model directory (env-overridable; default: the Qwen3-0.6B INT4 IR)."""
+        ai_root = os.environ.get('FLOSSWARE_AI_ROOT', os.path.expanduser('~/AI'))
+        return os.environ.get('NPU_MODEL_DIR',
+                              f'{ai_root}/models/openvino/qwen3-0.6b-int4')
+
+    def build_props(self, max_prompt_len: int) -> dict:
+        """Runtime properties for this device at the given prompt bound."""
+        raise NotImplementedError
+
+    def kv_capacity(self, max_prompt_len: int) -> int | None:
+        """Prompt+generated token bound for this device, or None (unbounded)."""
+        raise NotImplementedError
+
+    def load(self, props: dict):
+        """Create the real pipeline (lazy import of the runtime)."""
+        raise NotImplementedError
+
+
+class NpuPipelineBackend(PipelineBackend):
+    """OpenVINO GenAI NPUW path: bounded KV window, BEST_PERF tuning."""
+
+    device = 'NPU'
+
+    def build_props(self, max_prompt_len: int) -> dict:
+        props = dict(MAX_PROMPT_LEN=max_prompt_len,
+                     MIN_RESPONSE_LEN=MIN_RESPONSE_LEN,
+                     GENERATE_HINT='BEST_PERF')
+        cache = os.environ.get('NPUW_CACHE_DIR')
+        if cache:
+            props['CACHE_DIR'] = cache
+        return props
+
+    def kv_capacity(self, max_prompt_len: int) -> int | None:
+        # GenAI reads the configured (unaligned) values back from the compiled
+        # model, so this is the exact prompt+generated stop boundary (#13).
+        return max_prompt_len + MIN_RESPONSE_LEN
+
+    def load(self, props: dict):
+        import openvino_genai as genai
+        return genai.LLMPipeline(self.resolve_model_dir(), device='NPU', **props)
+
+
+class GpuPipelineBackend(PipelineBackend):
+    """Arc iGPU path: plain stateful LLMPipeline — no NPUW properties (the
+    plugin rejects them) and no KV window; optional f32 exactness hints."""
+
+    device = 'GPU'
+
+    def __init__(self, f32: bool = False):
+        self.f32 = f32
+
+    def build_props(self, max_prompt_len: int) -> dict:
+        return {}
+
+    def kv_capacity(self, max_prompt_len: int) -> int | None:
+        # The plain stateful path has NO KV window — capacity is None and
+        # the mpl/capacity request checks are skipped (M3 phase 1).
+        return None
+
+    def load(self, props: dict):
+        import openvino_genai as genai
+        model_dir = self.resolve_model_dir()
         if _is_multimodal(model_dir):
-            # f32 exactness hints are untested on the VLM path; leave them off.
+            # Multimodal exports (Qwen3.6-35B-A3B, Qwen3-VL, ...) are served
+            # text-only through VLMPipeline: LLMPipeline cannot load their
+            # graphs at all.  f32 hints are untested on the VLM path; off.
             return genai.VLMPipeline(model_dir, device='GPU')
         gpu_props = {}
-        if f32:
+        if self.f32:
             # Exactness mode: both hints are required on this build —
             # INFERENCE_PRECISION_HINT alone hits a Paged-Attention
             # block-size error (see docs/correctness.md / roadmap M2).
             gpu_props = {'INFERENCE_PRECISION_HINT': 'f32',
                          'KV_CACHE_PRECISION': 'f32'}
         return genai.LLMPipeline(model_dir, device='GPU', **gpu_props)
-    return genai.LLMPipeline(model_dir, device='NPU', **props)
+
+
+def make_backend(device: str = 'NPU', f32: bool = False) -> PipelineBackend:
+    """The backend seam: one PipelineBackend per supported device kind."""
+    if device == 'NPU':
+        return NpuPipelineBackend()
+    if device == 'GPU':
+        return GpuPipelineBackend(f32=f32)
+    raise ValueError(f'unknown device {device!r}')
+
+
+def _load_pipeline(props: dict, device: str = 'NPU', f32: bool = False):
+    """Create the real pipeline via the backend for *device*.
+
+    Kept as a module-level entry point (stable signature) so the serving
+    prototype and its tests can stub pipeline creation; the per-device
+    specifics live in the PipelineBackend implementations above.
+    """
+    return make_backend(device, f32=f32).load(props)
 
 
 class Worker:
@@ -257,12 +340,10 @@ class Worker:
         self.id = worker_id
         self.device = device
         self.max_prompt_len = max_prompt_len
-        # GenAI reads the configured (unaligned) values back from the compiled
-        # model, so this is the exact prompt+generated stop boundary (#13).
-        # GPU: the plain stateful path has NO KV window — capacity is None and
-        # the mpl/capacity request checks are skipped (M3 phase 1).
-        self.kv_capacity = (max_prompt_len + MIN_RESPONSE_LEN
-                            if device == 'NPU' else None)
+        # The device's capacity model lives behind the backend seam
+        # (issues #26-#28): NPUW KV window on NPU, unbounded on GPU.
+        self.backend = make_backend(device, f32=f32)
+        self.kv_capacity = self.backend.kv_capacity(max_prompt_len)
         self.queue_max = queue_max
         self.q: 'queue.Queue[dict | object]' = queue.Queue(maxsize=queue_max)
         self.requests_done = 0
@@ -273,14 +354,7 @@ class Worker:
         self._in_flight: dict | None = None
 
         t0 = time.perf_counter()
-        props = {}
-        if device == 'NPU':
-            props = dict(MAX_PROMPT_LEN=max_prompt_len,
-                         MIN_RESPONSE_LEN=MIN_RESPONSE_LEN,
-                         GENERATE_HINT='BEST_PERF')
-            cache = os.environ.get('NPUW_CACHE_DIR')
-            if cache:
-                props['CACHE_DIR'] = cache
+        props = self.backend.build_props(max_prompt_len)
         if pipeline_factory is not None:
             self.pipe = pipeline_factory(props)
         else:
