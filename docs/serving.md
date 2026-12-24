@@ -282,7 +282,9 @@ python3 -m pytest serving/ benchmarks/ -q   # or: python3 serving/test_server.py
 ## Reproduce
 
 ```bash
-cd thinkpad-p1-gen8 && source scripts/env.sh
+# env.sh (OpenVINO/GenAI paths, IE_NPU_COMPILER_TYPE=PLUGIN) lives in the
+# machine repo: https://github.com/FlossWare/thinkpad-p1-gen8
+source /path/to/thinkpad-p1-gen8/scripts/env.sh
 python3 serving/server.py --port 8931 --workers 1 &
 python3 serving/bench_serving.py --mode sequential --n 20
 python3 serving/bench_serving.py --mode concurrent --n 20 --clients 4

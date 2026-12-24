@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flossware-accelerator-serving"
+version = "0.1.0"
+description = "Reference HTTP serving stack for the FlossWare accelerator contracts (OpenVINO NPU/GPU pipelines, Anthropic + OpenAI protocol endpoints)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "FlossWare"}]
+
+# Protocol translation + contracts.  The OpenVINO GenAI runtime is
+# imported lazily by the server on the machine that owns the accelerator.
+dependencies = [
+    "flossware-accelerator @ git+https://github.com/FlossWare/accelerator.git@main",
+]
+
+[project.urls]
+Homepage = "https://github.com/FlossWare/accelerator-serving"
+Contracts = "https://github.com/FlossWare/accelerator"
+Issue = "https://github.com/FlossWare/thinkpad-p1-gen8/issues/28"
+
+[tool.pytest.ini_options]
+testpaths = ["serving"]
