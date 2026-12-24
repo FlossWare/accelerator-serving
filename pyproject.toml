@@ -11,10 +11,13 @@ requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [{name = "FlossWare"}]
 
-# Protocol translation + contracts.  The OpenVINO GenAI runtime is
-# imported lazily by the server on the machine that owns the accelerator.
+# Protocol translation + contracts + the accelerator backends.  The
+# OpenVINO GenAI runtime is imported lazily by the backends on the
+# machine that owns the accelerator.
 dependencies = [
     "flossware-accelerator @ git+https://github.com/FlossWare/accelerator.git@main",
+    "flossware-accelerator-npu @ git+https://github.com/FlossWare/accelerator-npu.git@main",
+    "flossware-accelerator-gpu @ git+https://github.com/FlossWare/accelerator-gpu.git@main",
 ]
 
 [project.urls]

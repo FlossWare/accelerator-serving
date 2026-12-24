@@ -2,9 +2,13 @@
 """Minimal multi-session LLM serving prototype over the NPUW pipeline.
 
 Architecture (single-pipeline mode, the recommended one):
-  - One persistent LLMPipeline owned by exactly one worker thread.
+  - Each worker lane is one accelerator backend (accelerator-npu /
+    accelerator-gpu) behind a BoundedFifoScheduler (concurrency 1):
+    the scheduler owns admission, dispatch, expiry, and cancellation;
+    the backend owns execution (issues #26-#28).
   - Client requests arrive via HTTP (ThreadingHTTPServer), are validated,
-    and enqueued; the worker executes them strictly sequentially.
+    and admitted behind the scheduler; a lane executes them strictly
+    sequentially. Deadlines span queue wait AND execution.
   - Session state is an explicit per-session token history; every request
     re-prefills its full history (stateless per request) — request isolation
     by construction: no pipeline state survives a request.
@@ -136,23 +140,28 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Protocol translation comes from the accelerator contracts package
 # (issues #26-#28): the adapters own payload validation and response shape
 # so this file owns transport only.
 try:
-    from accelerator import (ErrorKind, ExecutionError, FinishReason,
-                             InferenceResult)
+    from accelerator import (ErrorKind, ExecutionError,
+                             ExecutionState, InferenceRequest,
+                             InferenceResult, OverloadError)
     from accelerator.adapters import (AdapterError,
                                       AnthropicMessagesAdapter,
                                       OpenAIChatAdapter, error_body,
                                       http_status_for)
+    from accelerator.schedulers import BoundedFifoScheduler
 except ImportError as _missing:  # pragma: no cover - install guard
     raise SystemExit(
-        'serving/server.py requires the FlossWare accelerator contracts '
-        'package:\n  pip install --user '
-        'git+https://github.com/FlossWare/accelerator.git') from _missing
+        'serving/server.py requires the FlossWare accelerator packages:\n'
+        '  pip install --user git+https://github.com/FlossWare/accelerator.git\n'
+        '  pip install --user git+https://github.com/FlossWare/accelerator-npu.git\n'
+        '  pip install --user git+https://github.com/FlossWare/accelerator-gpu.git'
+        ) from _missing
 
 # The OpenVINO GenAI runtime is imported lazily in _load_pipeline().  The
 # guard below preserves the original "do not re-run the server in a GenAI
@@ -180,7 +189,6 @@ MAX_SESSION_PENDING = 8
 # Grace period, after the drain deadline, for HTTP handlers to write the
 # responses of work that finished (or was cancelled) during the drain.
 HANDLER_GRACE_S = 2.0
-SENTINEL = object()  # worker stop marker
 
 
 def _env_int(name: str, default: int) -> int:
@@ -225,155 +233,49 @@ _ANTHROPIC_ADAPTER = AnthropicMessagesAdapter(
 _OPENAI_ADAPTER = OpenAIChatAdapter(
     prompt_formatter=_role_tagged_prompt)
 
-#: Worker result finish_reason strings -> contract enum.
-_FINISH_REASONS = {'end_turn': FinishReason.END_TURN,
-                   'max_tokens': FinishReason.MAX_TOKENS,
-                   'length': FinishReason.LENGTH}
-
 
 class WorkerStopping(Exception):
     """Raised when a request is submitted to a worker that is shutting down."""
 
 
-def _is_multimodal(model_dir: str) -> bool:
-    """True when the IR is a vision-language export (needs VLMPipeline).
-
-    LLMPipeline fails on multimodal exports with a tensor-port error
-    ("Port for tensor name input_ids was not found"), because those graphs
-    route inputs through the embedding/vision interface.  Detection is by
-    config: an ``image_token_id`` or a ``ForConditionalGeneration``
-    architecture.  Unreadable configs default to the plain LLM path so the
-    error surfaces exactly as it did before.
-    """
-    try:
-        with open(os.path.join(model_dir, 'config.json')) as f:
-            config = json.load(f)
-    except (OSError, ValueError):
-        return False
-    if 'image_token_id' in config:
-        return True
-    architectures = config.get('architectures') or []
-    return any(isinstance(a, str) and a.endswith('ForConditionalGeneration')
-               for a in architectures)
-
-
-class PipelineBackend:
-    """Device seam between the serving layer and one OpenVINO pipeline.
-
-    This is the in-repo form of the accelerator contracts' inference-backend
-    boundary (issues #26-#28): the serving layer must not know OpenVINO,
-    NPUW, or Vulkan specifics beyond this interface.  The NPU and GPU
-    implementations move to accelerator-npu / accelerator-gpu once those
-    repos exist (#29, #30); until then they live here, behind the seam.
-
-    Subclasses own: runtime properties (NPUW props vs GPU hints), pipeline
-    construction, and the device's capacity model (KV window or None).
-    """
-
-    device = 'NPU'
-
-    def resolve_model_dir(self) -> str:
-        """Model directory (env-overridable; default: the Qwen3-0.6B INT4 IR)."""
-        ai_root = os.environ.get('FLOSSWARE_AI_ROOT', os.path.expanduser('~/AI'))
-        return os.environ.get('NPU_MODEL_DIR',
-                              f'{ai_root}/models/openvino/qwen3-0.6b-int4')
-
-    def build_props(self, max_prompt_len: int) -> dict:
-        """Runtime properties for this device at the given prompt bound."""
-        raise NotImplementedError
-
-    def kv_capacity(self, max_prompt_len: int) -> int | None:
-        """Prompt+generated token bound for this device, or None (unbounded)."""
-        raise NotImplementedError
-
-    def load(self, props: dict):
-        """Create the real pipeline (lazy import of the runtime)."""
-        raise NotImplementedError
-
-
-class NpuPipelineBackend(PipelineBackend):
-    """OpenVINO GenAI NPUW path: bounded KV window, BEST_PERF tuning."""
-
-    device = 'NPU'
-
-    def build_props(self, max_prompt_len: int) -> dict:
-        props = dict(MAX_PROMPT_LEN=max_prompt_len,
-                     MIN_RESPONSE_LEN=MIN_RESPONSE_LEN,
-                     GENERATE_HINT='BEST_PERF')
-        cache = os.environ.get('NPUW_CACHE_DIR')
-        if cache:
-            props['CACHE_DIR'] = cache
-        return props
-
-    def kv_capacity(self, max_prompt_len: int) -> int | None:
-        # GenAI reads the configured (unaligned) values back from the compiled
-        # model, so this is the exact prompt+generated stop boundary (#13).
-        return max_prompt_len + MIN_RESPONSE_LEN
-
-    def load(self, props: dict):
-        import openvino_genai as genai
-        return genai.LLMPipeline(self.resolve_model_dir(), device='NPU', **props)
-
-
-class GpuPipelineBackend(PipelineBackend):
-    """Arc iGPU path: plain stateful LLMPipeline — no NPUW properties (the
-    plugin rejects them) and no KV window; optional f32 exactness hints."""
-
-    device = 'GPU'
-
-    def __init__(self, f32: bool = False):
-        self.f32 = f32
-
-    def build_props(self, max_prompt_len: int) -> dict:
-        return {}
-
-    def kv_capacity(self, max_prompt_len: int) -> int | None:
-        # The plain stateful path has NO KV window — capacity is None and
-        # the mpl/capacity request checks are skipped (M3 phase 1).
-        return None
-
-    def load(self, props: dict):
-        import openvino_genai as genai
-        model_dir = self.resolve_model_dir()
-        if _is_multimodal(model_dir):
-            # Multimodal exports (Qwen3.6-35B-A3B, Qwen3-VL, ...) are served
-            # text-only through VLMPipeline: LLMPipeline cannot load their
-            # graphs at all.  f32 hints are untested on the VLM path; off.
-            return genai.VLMPipeline(model_dir, device='GPU')
-        gpu_props = {}
-        if self.f32:
-            # Exactness mode: both hints are required on this build —
-            # INFERENCE_PRECISION_HINT alone hits a Paged-Attention
-            # block-size error (see docs/correctness.md / roadmap M2).
-            gpu_props = {'INFERENCE_PRECISION_HINT': 'f32',
-                         'KV_CACHE_PRECISION': 'f32'}
-        return genai.LLMPipeline(model_dir, device='GPU', **gpu_props)
-
-
-def make_backend(device: str = 'NPU', f32: bool = False) -> PipelineBackend:
-    """The backend seam: one PipelineBackend per supported device kind."""
-    if device == 'NPU':
-        return NpuPipelineBackend()
-    if device == 'GPU':
-        return GpuPipelineBackend(f32=f32)
-    raise ValueError(f'unknown device {device!r}')
+def _default_model_dir() -> str:
+    """Model directory (env-overridable; default: the Qwen3-0.6B INT4 IR)."""
+    ai_root = os.environ.get('FLOSSWARE_AI_ROOT', os.path.expanduser('~/AI'))
+    return os.environ.get('NPU_MODEL_DIR',
+                          f'{ai_root}/models/openvino/qwen3-0.6b-int4')
 
 
 def _load_pipeline(props: dict, device: str = 'NPU', f32: bool = False):
-    """Create the real pipeline via the backend for *device*.
+    """Module-level pipeline entry point (stable test-patch surface).
 
-    Kept as a module-level entry point (stable signature) so the serving
-    prototype and its tests can stub pipeline creation; the per-device
-    specifics live in the PipelineBackend implementations above.
+    Production construction lives in the accelerator backend repos
+    (``accelerator_npu.load_npu_pipeline`` /
+    ``accelerator_gpu.load_gpu_pipeline``) -- one loader per device, shared
+    by the backends and any pre-building stack.  This shim exists so tests
+    can stub pipeline creation wholesale (``server._load_pipeline = ...``).
     """
-    return make_backend(device, f32=f32).load(props)
+    if device == 'GPU':
+        from accelerator_gpu import load_gpu_pipeline
+        return load_gpu_pipeline(_default_model_dir(), f32=f32)
+    from accelerator_npu import load_npu_pipeline
+    return load_npu_pipeline(_default_model_dir(), props)
 
 
 class Worker:
-    """Owns one LLMPipeline; executes queued requests sequentially.
+    """One execution lane: an accelerator backend behind a bounded FIFO
+    scheduler (issues #26-#28).
 
-    ``pipeline_factory`` and ``token_counter`` are injection points for the
-    stub-based test suite; production callers omit them.
+    The serving layer keeps the historical Worker surface -- submit/stop,
+    health counters, count_tokens, a joinable thread -- while admission,
+    dispatch, expiry, and cancellation are owned by
+    :class:`accelerator.schedulers.BoundedFifoScheduler` and execution by
+    the accelerator-npu / accelerator-gpu backends.  Deadlines now span
+    queue wait AND execution, so a request that would outlive the
+    handler's timeout is never dispatched late (issue #27).
+
+    ``pipeline_factory`` and ``token_counter`` remain the stub injection
+    points; production callers omit them and the real OpenVINO pipeline
+    loads at startup (:meth:`accelerator_npu.OpenVinoNpuBackend.warm_up`).
     """
 
     def __init__(self, worker_id: int, max_prompt_len: int,
@@ -385,36 +287,123 @@ class Worker:
         self.id = worker_id
         self.device = device
         self.max_prompt_len = max_prompt_len
-        # The device's capacity model lives behind the backend seam
-        # (issues #26-#28): NPUW KV window on NPU, unbounded on GPU.
-        self.backend = make_backend(device, f32=f32)
-        self.kv_capacity = self.backend.kv_capacity(max_prompt_len)
         self.queue_max = queue_max
-        self.q: 'queue.Queue[dict | object]' = queue.Queue(maxsize=queue_max)
-        self.requests_done = 0
-        self.cancelled = 0
-        self.errors = 0
-        self._lock = threading.Lock()
-        self._stopping = False
-        self._in_flight: dict | None = None
-
-        t0 = time.perf_counter()
-        props = self.backend.build_props(max_prompt_len)
-        if pipeline_factory is not None:
-            self.pipe = pipeline_factory(props)
+        self.backend = self._make_backend(device, f32, max_prompt_len,
+                                          pipeline_factory, token_counter)
+        # The device's capacity model lives behind the backend seam:
+        # NPUW KV window on NPU (mpl + mrl), unbounded on GPU (M3 phase 1).
+        caps = self.backend.capabilities()
+        self.kv_capacity = caps.extra.get('kv_capacity') if device == 'NPU' \
+            else None
+        self._model_name = next(iter(caps.models))
+        self.scheduler = BoundedFifoScheduler(queue_max=queue_max, concurrency=1)
+        self._stopped = False
+        self._stop_lock = threading.Lock()
+        self.tokenizer = None   # production: the backend owns the tokenizer
+        # Production warms the pipeline at startup so a bad model dir or
+        # runtime fails fast (and load_s measures the real load); the
+        # stub-based tests inject a factory/counter and stay lazy.
+        if pipeline_factory is None and token_counter is None:
+            t0 = time.perf_counter()
+            self.backend.warm_up()
+            self.load_s = time.perf_counter() - t0
         else:
-            self.pipe = _load_pipeline(props, device=device, f32=f32)
-        self.load_s = time.perf_counter() - t0
-        if token_counter is None:
-            self.tokenizer = self.pipe.get_tokenizer()
-            self._token_counter = self._count_with_tokenizer
-        else:
-            self.tokenizer = None
-            self._token_counter = token_counter
+            self.load_s = 0.0
 
-        self.thread = threading.Thread(target=self._run, name=f'npu-worker-{worker_id}',
-                                       daemon=True)
-        self.thread.start()
+    @staticmethod
+    def _make_backend(device: str, f32: bool, max_prompt_len: int,
+                      pipeline_factory, token_counter):
+        """The accelerator backend for one device, injection points kept."""
+        if device == 'NPU':
+            from accelerator_npu import NpuConfig, OpenVinoNpuBackend
+            return OpenVinoNpuBackend(
+                config=NpuConfig(max_prompt_len=max_prompt_len,
+                                 min_response_len=MIN_RESPONSE_LEN,
+                                 cache_dir=os.environ.get('NPUW_CACHE_DIR')),
+                pipeline_factory=(pipeline_factory
+                                  or (lambda props: _load_pipeline(
+                                      props, device='NPU'))),
+                token_counter=token_counter)
+        if device == 'GPU':
+            from accelerator_gpu import GpuConfig, OpenVinoGpuBackend
+            return OpenVinoGpuBackend(
+                config=GpuConfig(f32=f32,
+                                 max_new_tokens_max=MAX_NEW_TOKENS_MAX),
+                pipeline_factory=(pipeline_factory
+                                  or (lambda props: _load_pipeline(
+                                      props, device='GPU', f32=f32))),
+                token_counter=token_counter)
+        raise ValueError(f'unknown device {device!r}')
+
+    # -- request lifecycle -----------------------------------------------------
+
+    def submit(self, req: dict) -> None:
+        """Admit one request behind the scheduler; the handle lands in
+        ``req['handle']`` (deadlines span queue wait and execution).
+
+        Raises ``queue.Full`` when this lane's queue is full and
+        ``WorkerStopping`` when the lane has begun shutting down.
+        """
+        with self._stop_lock:
+            if self._stopped:
+                raise WorkerStopping()
+        ireq = InferenceRequest(
+            request_id=f'w{self.id}-{uuid.uuid4().hex[:12]}',
+            model=self._model_name,
+            prompt=req['prompt'],
+            max_new_tokens=req['max_new_tokens'],
+            deadline=req.get('deadline'),
+            metadata={'device': self.device})
+        try:
+            req['handle'] = self.scheduler.submit(ireq, self.backend)
+        except OverloadError:
+            raise queue.Full(f'worker {self.id} queue full '
+                             f'({self.queue_max})') from None
+
+    def stop(self) -> int:
+        """Cancel queued-not-started work; running work is allowed to
+        finish (drained via :attr:`thread`).
+
+        Returns the number of queued requests that were cancelled.
+        Idempotent and safe to call while a request is executing.
+        """
+        with self._stop_lock:
+            first = not self._stopped
+            self._stopped = True
+        if not first:
+            return 0
+        return self.scheduler.shutdown(drain_timeout=0.0)
+
+    # -- health/telemetry facade --------------------------------------------------
+
+    @property
+    def thread(self):
+        """The dispatcher thread: exits once stopped AND drained."""
+        return self.scheduler.threads[0]
+
+    @property
+    def requests_done(self) -> int:
+        m = self.scheduler.metrics()
+        return m.completed + m.failed
+
+    @property
+    def cancelled(self) -> int:
+        return self.scheduler.metrics().cancelled
+
+    @property
+    def errors(self) -> int:
+        return self.scheduler.metrics().failed
+
+    def queue_depth(self) -> int:
+        return self.scheduler.metrics().queued_now
+
+    def busy(self) -> bool:
+        return self.scheduler.metrics().active_now > 0
+
+    # -- token counting -------------------------------------------------------------
+
+    def count_tokens(self, text: str) -> int:
+        return self.backend.count_tokens(text)
 
     def _count_with_tokenizer(self, text: str) -> int:
         # ov.Tensor.data is a numpy ndarray (.size = element count); plain
@@ -423,112 +412,6 @@ class Worker:
         data = self.tokenizer.encode(text).input_ids.data
         size = getattr(data, 'size', None)
         return int(size) if size is not None else len(data)
-
-    def count_tokens(self, text: str) -> int:
-        return self._token_counter(text)
-
-    def _run(self) -> None:
-        while True:
-            try:
-                item = self.q.get()
-            except Exception:  # noqa: BLE001 - queue.get does not normally raise
-                continue
-            if item is SENTINEL:
-                return
-            assert isinstance(item, dict)
-            with self._lock:
-                self._in_flight = item
-            try:
-                if item.get('cancelled'):
-                    # Client already gave up before the worker picked it up.
-                    item['error'] = 'request cancelled after client timeout'
-                    item['status'] = 504
-                else:
-                    t0 = time.perf_counter()
-                    out = self.pipe.generate(item['prompt'],
-                                             max_new_tokens=item['max_new_tokens'],
-                                             do_sample=False)
-                    # VLMPipeline (multimodal exports served text-only)
-                    # returns VLMDecodedResults, not a plain string.
-                    text = out.texts[0] if getattr(out, 'texts', None) else out
-                    # Tokenizer-true accounting (issue #24): protocol
-                    # adapters must never estimate usage from characters.
-                    n_gen = self.count_tokens(text)
-                    n_prompt = item.get('prompt_tokens')
-                    if n_prompt is None:
-                        n_prompt = self.count_tokens(item['prompt'])
-                    # Finish reason reported, never defaulted: the NPU KV
-                    # window (prompt + generated) silently truncates, so a
-                    # generation stopped at the boundary is a length stop,
-                    # not a natural turn.
-                    if (self.kv_capacity is not None and n_gen <
-                            item['max_new_tokens']
-                            and n_prompt + n_gen >= self.kv_capacity):
-                        finish = 'length'
-                    elif n_gen >= item['max_new_tokens']:
-                        finish = 'max_tokens'
-                    else:
-                        finish = 'end_turn'
-                    item['result'] = {
-                        'text': text,
-                        'gen_s': round(time.perf_counter() - t0, 3),
-                        'worker': self.id,
-                        'generated_tokens': n_gen,
-                        'prompt_tokens': n_prompt,
-                        'finish_reason': finish,
-                    }
-            except Exception as e:  # noqa: BLE001 - a request must not kill the worker
-                self.errors += 1
-                item['error'] = f'{type(e).__name__}: {e}'
-            finally:
-                with self._lock:
-                    self._in_flight = None
-                self.requests_done += 1
-                item['done'].set()
-
-    def submit(self, req: dict) -> None:
-        """Enqueue a validated request; raises queue.Full or WorkerStopping."""
-        with self._lock:
-            if self._stopping:
-                raise WorkerStopping()
-            self.q.put_nowait(req)
-
-    def stop(self) -> int:
-        """Cancel queued-not-started work, then ask the thread to exit.
-
-        Returns the number of requests that were cancelled.  Idempotent and
-        safe to call while the worker is executing an in-flight request (that
-        request is allowed to finish).  The submit/stop lock guarantees that
-        nothing can be enqueued after cancellation has begun.
-        """
-        with self._lock:
-            if self._stopping:
-                return 0
-            self._stopping = True
-            cancelled = 0
-            while True:
-                try:
-                    item = self.q.get_nowait()
-                except queue.Empty:
-                    break
-                if item is SENTINEL:
-                    continue
-                assert isinstance(item, dict)
-                item['error'] = 'server shutting down'
-                item['status'] = 503
-                item['done'].set()
-                cancelled += 1
-            self.cancelled += cancelled
-            # The queue was just drained, so there is room for the sentinel.
-            self.q.put_nowait(SENTINEL)
-            return cancelled
-
-    def queue_depth(self) -> int:
-        return self.q.qsize()
-
-    def busy(self) -> bool:
-        with self._lock:
-            return self._in_flight is not None
 
 
 class SessionGate:
@@ -1065,10 +948,12 @@ def make_handler(state: ServerState):
                         protocol)
                     return
 
+            # The deadline spans queue wait AND execution (issue #27): a
+            # request that would outlive the timeout is never dispatched
+            # late.
             req = {'prompt': ireq.prompt,
                    'max_new_tokens': ireq.max_new_tokens,
-                   'prompt_tokens': n_tok,
-                   'done': threading.Event()}
+                   'deadline': time.monotonic() + 600}
             try:
                 state.submit(req)
             except queue.Full:
@@ -1076,24 +961,37 @@ def make_handler(state: ServerState):
                     ErrorKind.OVERLOAD, 'all worker queues are full',
                     protocol)
                 return
-            if not req['done'].wait(timeout=600):
+            handle = req['handle']
+            if not handle.wait(timeout=600):
+                handle.cancel()   # queued-not-started: never dispatched
                 self._protocol_error(
                     ErrorKind.TIMEOUT, 'generation timed out', protocol)
                 return
-            if 'error' in req:
-                self._protocol_error(
-                    ErrorKind.BACKEND_FAILURE, str(req['error']),
-                    protocol)
+            if handle.state() is ExecutionState.CANCELLED:
+                # Shutdown cancelled it while queued (Worker.stop).
+                self._json(503, error_body(ExecutionError(
+                    ErrorKind.INVALID_REQUEST,
+                    'server shutting down'), protocol))
                 return
-            r = req['result']
+            if handle.state() is ExecutionState.EXPIRED:
+                # The deadline passed while queued: never dispatched.
+                self._protocol_error(ErrorKind.TIMEOUT,
+                                     'generation timed out', protocol)
+                return
+            try:
+                result = handle.result()
+            except ExecutionError as e:
+                self._protocol_error(ErrorKind.BACKEND_FAILURE,
+                                     e.message, protocol)
+                return
             ires = InferenceResult(
                 request_id=ireq.request_id,
-                text=r['text'],
-                generated_tokens=r['generated_tokens'],
-                finish_reason=_FINISH_REASONS[r['finish_reason']],
-                backend=f'worker-{r["worker"]}',
+                text=result.text,
+                generated_tokens=result.generated_tokens,
+                finish_reason=result.finish_reason,
+                backend=f'worker-{worker.id}',
                 device=worker.device,
-                prompt_tokens=r['prompt_tokens'],
+                prompt_tokens=result.prompt_tokens,
                 details={'model': model},
             )
             # render raises (500) rather than estimating if token
@@ -1204,11 +1102,15 @@ def make_handler(state: ServerState):
                     })
                     return
 
+                # The deadline spans queue wait AND execution (issue #27):
+                # a request that would outlive the timeout is never
+                # dispatched late.  If it already started, its result is
+                # abandoned: it is never recorded in the session history, so
+                # releasing the session gate now cannot reorder history.
                 req = {'prompt': full_prompt, 'max_new_tokens': max_new,
-                       'prompt_tokens': n_tok,
-                       'done': threading.Event()}
+                       'deadline': time.monotonic() + GENERATE_TIMEOUT_S}
                 try:
-                    state.submit(req)
+                    worker = state.submit(req)
                 except WorkerStopping:
                     self._json(503, {'error': 'shutting_down'})
                     return
@@ -1220,22 +1122,30 @@ def make_handler(state: ServerState):
                     })
                     return
 
-                if not req['done'].wait(timeout=GENERATE_TIMEOUT_S):
-                    # Ask the worker to skip it if it has not started.  If it
-                    # already started, its result is abandoned: it is never
-                    # recorded in the session history, so releasing the
-                    # session gate now cannot reorder history.  The 504 is
-                    # delivered after GENERATE_TIMEOUT_S, not after the
-                    # (possibly wedged) generation returns.
-                    req['cancelled'] = True
+                handle = req['handle']
+                if not handle.wait(timeout=GENERATE_TIMEOUT_S):
+                    handle.cancel()   # queued-not-started: never dispatched
                     self._json(504, {'error': 'timeout'})
                     return
-                if 'error' in req:
-                    self._json(req.get('status', 500), {'error': req['error']})
+                if handle.state() is ExecutionState.CANCELLED:
+                    self._json(503, {'error': 'server shutting down'})
                     return
-                state.sessions.record(entry, prompt, req['result']['text'])
+                if handle.state() is ExecutionState.EXPIRED:
+                    self._json(504, {'error': 'timeout'})
+                    return
+                try:
+                    result = handle.result()
+                except ExecutionError as e:
+                    self._json(500, {'error': e.message})
+                    return
+                state.sessions.record(entry, prompt, result.text)
                 self._json(200, {'session': session, 'prompt_tokens': n_tok,
-                                 **req['result']})
+                                 'text': result.text,
+                                 'gen_s': result.execution_s,
+                                 'worker': worker.id,
+                                 'generated_tokens': result.generated_tokens,
+                                 'prompt_tokens': result.prompt_tokens,
+                                 'finish_reason': result.finish_reason.value})
             finally:
                 # Records completion time and releases the ticket; after this
                 # the entry may be evicted by a later admission.

@@ -57,11 +57,13 @@ On the machine: `source /path/to/thinkpad-p1-gen8/scripts/env.sh` first
 ## Status
 
 - [x] Protocol endpoints via `accelerator.adapters` (#28, thinkpad #24)
-- [x] PipelineBackend seam (NPU/GPU) ready for the accelerator-npu /
-      accelerator-gpu backends
-- [ ] Execution path migration: the Worker queue becomes
-      `BoundedFifoScheduler` behind the same external contracts (#28)
-- [ ] Consume the `accelerator-npu` / `accelerator-gpu` backends directly
+- [x] Execution path on the contracts: each Worker lane is an
+      accelerator-npu / accelerator-gpu backend behind a
+      `BoundedFifoScheduler` — admission, dispatch, expiry, and
+      cancellation are the scheduler's; execution is the backend's;
+      deadlines span queue wait AND execution (#27, #28)
+- [x] The full stub-based behaviour suite passes unchanged (48 tests:
+      sessions, races, shutdown drain, protocol honesty)
 
 ## License
 
